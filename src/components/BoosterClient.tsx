@@ -37,7 +37,7 @@ interface BoostResult {
 }
 
 interface Props {
-  user: { email: string };
+  user: { email: string; id: string };
   plan: string;
   searchesUsed: number;
   searchesLimit: number;
@@ -210,19 +210,16 @@ export default function BoosterClient({
 
       // Déduplications vs CRM existant
       const supabase = createClient();
-      const { data: { user: authUser } } = await supabase.auth.getUser();
       const savedIds = new Set<string>();
       const savedPhones = new Set<string>();
 
-      if (authUser) {
-        const { data: existing } = await supabase
-          .from("prospects")
-          .select("google_place_id, phone")
-          .eq("user_id", authUser.id);
-        for (const p of existing ?? []) {
-          if (p.google_place_id) savedIds.add(p.google_place_id);
-          if (p.phone) savedPhones.add(p.phone);
-        }
+      const { data: existing } = await supabase
+        .from("prospects")
+        .select("google_place_id, phone")
+        .eq("user_id", user.id);
+      for (const p of existing ?? []) {
+        if (p.google_place_id) savedIds.add(p.google_place_id);
+        if (p.phone) savedPhones.add(p.phone);
       }
 
       const enriched: BoostResult[] = (data.results as BoostResult[]).map((r) => ({
@@ -259,11 +256,9 @@ export default function BoosterClient({
     setSaveError(null);
 
     const supabase = createClient();
-    const { data: { user: authUser } } = await supabase.auth.getUser();
-    if (!authUser) { setSaveLoading(false); setSaveError("Non authentifié."); return; }
 
     const prospects = newResults.map((r) => ({
-      user_id: authUser.id,
+      user_id: user.id,
       name: r.name,
       phone: r.phone,
       address: r.address,

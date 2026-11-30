@@ -129,10 +129,12 @@ export default function CrmClient({
   initialProspects,
   initialFolders = [],
   userEmail,
+  userId,
 }: {
   initialProspects: Prospect[];
   initialFolders?: ProspectFolder[];
   userEmail: string;
+  userId: string;
 }) {
   const [prospects, setProspects] = useState<Prospect[]>(initialProspects);
   const [folders, setFolders] = useState<ProspectFolder[]>(initialFolders);
@@ -168,8 +170,7 @@ export default function CrmClient({
     let cancelled = false;
     async function loadAll() {
       setLoadingMore(true);
-      const { data: { user } } = await supabase.auth.getUser();
-      if (!user || cancelled) { setLoadingMore(false); return; }
+      if (cancelled) { setLoadingMore(false); return; }
 
       const PAGE = 1000;
       // start at 200 (already loaded by SSR)
@@ -179,7 +180,7 @@ export default function CrmClient({
         const { data } = await supabase
           .from("prospects")
           .select("*")
-          .eq("user_id", user.id)
+          .eq("user_id", userId)
           .order("created_at", { ascending: false })
           .range(offset, offset + PAGE - 1);
         if (!data || data.length === 0) break;
@@ -200,7 +201,7 @@ export default function CrmClient({
         const { data } = await supabase
           .from("call_logs")
           .select("id, prospect_id, called_at, outcome, contact_name, note")
-          .eq("user_id", user.id)
+          .eq("user_id", userId)
           .order("called_at", { ascending: false })
           .range(logOffset, logOffset + PAGE - 1);
         if (!data || data.length === 0) break;
@@ -346,66 +347,100 @@ export default function CrmClient({
     }));
 
     const now = new Date().toISOString();
-    const { data: { user: u } } = await supabase.auth.getUser();
 
-    // Update DB: propagate to all duplicates with same phone
-    let updateError = null;
-    if (phone && u) {
-      const { error } = await supabase
+    // Propagation à tous les doublons du même numéro.
+    // `.select("id")` est indispensable : sans session valide la RLS rejette
+    // la mise à jour SANS renvoyer d'erreur. Compter les lignes réellement
+    // modifiées est le seul moyen de détecter ce cas (sinon on affichait un
+    // toast de succès mensonger et l'appel n'était jamais comptabilisé).
+    let updated: { id: string }[] | null = null;
+    let updateError: { message: string } | null = null;
+
+    if (phone) {
+      const { data, error } = await supabase
         .from("prospects")
         .update({ status, updated_at: now })
-        .eq("user_id", u.id)
-        .eq("phone", phone);
-      updateError = error;
-    }
-    if (!phone || updateError) {
-      // Fallback: update only the target record
-      const { error } = await supabase
-        .from("prospects")
-        .update({ status, updated_at: now })
-        .eq("id", id);
+        .eq("user_id", userId)
+        .eq("phone", phone)
+        .select("id");
+      updated = data;
       updateError = error;
     }
 
-    if (updateError) {
-      toast("Erreur lors de la mise à jour du statut", "error");
+    if (!phone || updateError || !updated?.length) {
+      // Repli : la ligne ciblée uniquement
+      const { data, error } = await supabase
+        .from("prospects")
+        .update({ status, updated_at: now })
+        .eq("id", id)
+        .select("id");
+      updated = data;
+      updateError = error;
+    }
+
+    if (updateError || !updated?.length) {
+      toast(
+        updateError
+          ? "Erreur lors de la mise à jour du statut"
+          : "Session expirée — reconnectez-vous, ce changement n'a pas été enregistré",
+        "error"
+      );
       return;
     }
+
     toast(`Statut mis à jour : ${status}`, "success");
-    // Auto-log the interaction
-    if (u) {
-      const { data: log } = await supabase
-        .from("call_logs")
-        .insert({ user_id: u.id, prospect_id: id, outcome: status, called_at: now })
-        .select()
-        .single();
-      if (log) {
-        setCallLogs((prev) => ({
-          ...prev,
-          [id]: [{ id: log.id, called_at: log.called_at, outcome: log.outcome, contact_name: log.contact_name, note: log.note }, ...(prev[id] ?? [])],
-        }));
-      }
+
+    // Journalisation de l'interaction — c'est elle qui alimente les
+    // statistiques d'appels (Analytics + historique par prospect).
+    const { data: log, error: logError } = await supabase
+      .from("call_logs")
+      .insert({ user_id: userId, prospect_id: id, outcome: status, called_at: now })
+      .select()
+      .single();
+
+    if (logError) {
+      toast("Appel non comptabilisé dans les statistiques", "error");
+      return;
     }
+
+    if (log) {
+      setCallLogs((prev) => ({
+        ...prev,
+        [id]: [{ id: log.id, called_at: log.called_at, outcome: log.outcome, contact_name: log.contact_name, note: log.note }, ...(prev[id] ?? [])],
+      }));
+    }
+  }
+
+  /**
+   * Écrit sur un prospect et vérifie qu'une ligne a réellement changé.
+   * Sans session valide la RLS rejette l'écriture SANS renvoyer d'erreur :
+   * on affichait alors "enregistré" alors que rien n'était sauvegardé.
+   * Retourne null si tout va bien, sinon le message à afficher.
+   */
+  async function patchProspect(id: string, fields: Record<string, unknown>): Promise<string | null> {
+    const { data, error } = await supabase
+      .from("prospects")
+      .update({ ...fields, updated_at: new Date().toISOString() })
+      .eq("id", id)
+      .eq("user_id", userId)
+      .select("id");
+    if (error) return error.message;
+    if (!data?.length) return "Session expirée — reconnectez-vous, la modification n'a pas été enregistrée";
+    return null;
   }
 
   async function saveContactName(id: string, contact_name: string) {
     setProspects((prev) => prev.map((p) => (p.id === id ? { ...p, contact_name } : p)));
-    const { error } = await supabase
-      .from("prospects")
-      .update({ contact_name, updated_at: new Date().toISOString() })
-      .eq("id", id);
-    if (error) toast("Erreur lors de l'enregistrement du contact", "error");
+    const problem = await patchProspect(id, { contact_name });
+    if (problem) toast(problem, "error");
   }
 
   async function saveCallbackAt(id: string, value: string) {
     const callback_at = value ? new Date(value).toISOString() : null;
     setProspects((prev) => prev.map((p) => (p.id === id ? { ...p, callback_at } : p)));
-    const { error } = await supabase
-      .from("prospects")
-      .update({ callback_at, updated_at: new Date().toISOString() })
-      .eq("id", id);
-    if (error) {
-      toast("Erreur lors de la sauvegarde du rappel", "error");
+    const problem = await patchProspect(id, { callback_at });
+    if (problem) {
+      toast(problem, "error");
     } else {
       toast(callback_at ? `Rappel programmé : ${new Date(callback_at).toLocaleString("fr-FR")}` : "Rappel supprimé", "success");
     }
@@ -415,12 +450,9 @@ export default function CrmClient({
     const note = noteValues[id] ?? "";
     setProspects((prev) => prev.map((p) => (p.id === id ? { ...p, note } : p)));
     setEditingNote(null);
-    const { error } = await supabase
-      .from("prospects")
-      .update({ note, updated_at: new Date().toISOString() })
-      .eq("id", id);
-    if (error) {
-      toast("Erreur lors de l'enregistrement de la note", "error");
+    const problem = await patchProspect(id, { note });
+    if (problem) {
+      toast(problem, "error");
     } else {
       toast("Note enregistrée", "success");
     }
@@ -429,9 +461,14 @@ export default function CrmClient({
   async function deleteProspect(id: string) {
     const prospect = prospects.find((p) => p.id === id);
     setProspects((prev) => prev.filter((p) => p.id !== id));
-    const { error } = await supabase.from("prospects").delete().eq("id", id);
-    if (error) {
-      toast("Erreur lors de la suppression", "error");
+    const { data: removed, error } = await supabase
+      .from("prospects")
+      .delete()
+      .eq("id", id)
+      .eq("user_id", userId)
+      .select("id");
+    if (error || !removed?.length) {
+      toast(error ? "Erreur lors de la suppression" : "Session expirée — reconnectez-vous, la modification n'a pas été enregistrée", "error");
       if (prospect) setProspects((prev) => [prospect, ...prev]);
     } else {
       toast(`${prospect?.name ?? "Prospect"} supprimé`, "info");
@@ -441,11 +478,9 @@ export default function CrmClient({
   async function createFolder() {
     const name = newFolderName.trim();
     if (!name) return;
-    const { data: { user: u } } = await supabase.auth.getUser();
-    if (!u) return;
     const { data, error } = await supabase
       .from("prospect_folders")
-      .insert({ user_id: u.id, name, color: newFolderColor })
+      .insert({ user_id: userId, name, color: newFolderColor })
       .select()
       .single();
     if (error) { toast("Erreur lors de la création du dossier", "error"); return; }
@@ -468,11 +503,8 @@ export default function CrmClient({
 
   async function moveToFolder(prospectId: string, folderId: string | null) {
     setProspects((prev) => prev.map((p) => p.id === prospectId ? { ...p, folder_id: folderId } : p));
-    const { error } = await supabase
-      .from("prospects")
-      .update({ folder_id: folderId })
-      .eq("id", prospectId);
-    if (error) toast("Erreur lors du déplacement", "error");
+    const problem = await patchProspect(prospectId, { folder_id: folderId });
+    if (problem) toast(problem, "error");
   }
 
   // Reset display limit whenever filters change
@@ -496,6 +528,29 @@ export default function CrmClient({
     return Array.from(byPhone.values()).sort(
       (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
     );
+  })();
+
+  // Les doublons d'un même numéro sont fusionnés à l'affichage : leur
+  // historique d'appels doit suivre, sinon les interactions enregistrées sur
+  // un doublon masqué n'apparaissent nulle part ("Aucun appel enregistré").
+  const logsByProspect = (() => {
+    const idsByPhone = new Map<string, string[]>();
+    for (const p of prospects) {
+      const key = p.phone?.trim() || p.id;
+      const arr = idsByPhone.get(key);
+      if (arr) arr.push(p.id);
+      else idsByPhone.set(key, [p.id]);
+    }
+    const merged: Record<string, CallLog[]> = {};
+    for (const p of dedupedProspects) {
+      const key = p.phone?.trim() || p.id;
+      const seen = new Set<string>();
+      merged[p.id] = (idsByPhone.get(key) ?? [p.id])
+        .flatMap((pid) => callLogs[pid] ?? [])
+        .filter((l) => (seen.has(l.id) ? false : (seen.add(l.id), true)))
+        .sort((a, b) => new Date(b.called_at).getTime() - new Date(a.called_at).getTime());
+    }
+    return merged;
   })();
 
   const uniqueCities = Array.from(new Set(dedupedProspects.map((p) => p.query_city).filter(Boolean))) as string[];
@@ -612,6 +667,7 @@ export default function CrmClient({
           </div>
           {showCsvImport && (
             <CsvImportModal
+              userId={userId}
               onClose={() => setShowCsvImport(false)}
               onImported={(count) => {
                 toast(`${count} prospect${count !== 1 ? "s" : ""} importé${count !== 1 ? "s" : ""}`, "success");
@@ -878,7 +934,7 @@ export default function CrmClient({
                 <ProspectRow
                   prospect={prospect}
                   folders={folders}
-                  callLogs={callLogs[prospect.id] ?? []}
+                  callLogs={logsByProspect[prospect.id] ?? []}
                   logExpanded={expandedLog === prospect.id}
                   onToggleLog={() => setExpandedLog(expandedLog === prospect.id ? null : prospect.id)}
                   editingNote={editingNote}

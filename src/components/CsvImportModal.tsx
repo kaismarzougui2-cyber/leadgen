@@ -13,6 +13,7 @@ interface ParsedRow {
 }
 
 interface Props {
+  userId: string;
   onClose: () => void;
   onImported: (count: number) => void;
 }
@@ -64,7 +65,7 @@ function parseCSV(text: string): ParsedRow[] {
   }).filter((r) => r.name && r.phone);
 }
 
-export default function CsvImportModal({ onClose, onImported }: Props) {
+export default function CsvImportModal({ userId, onClose, onImported }: Props) {
   const [rows, setRows] = useState<ParsedRow[]>([]);
   const [fileName, setFileName] = useState("");
   const [importing, setImporting] = useState(false);
@@ -96,16 +97,22 @@ export default function CsvImportModal({ onClose, onImported }: Props) {
     setError(null);
 
     const supabase = createClient();
-    const { data: { user } } = await supabase.auth.getUser();
-    if (!user) { setError("Non authentifié."); setImporting(false); return; }
 
-    // Fetch existing phones to deduplicate
-    const { data: existing } = await supabase
-      .from("prospects")
-      .select("phone")
-      .eq("user_id", user.id)
-      .range(0, 9999);
-    const existingPhones = new Set((existing ?? []).map((p) => p.phone?.replace(/\s/g, "")));
+    // Déduplication : on pagine, sinon max_rows tronque la liste des
+    // téléphones existants et on réimporte des doublons.
+    const existing: { phone: string | null }[] = [];
+    for (let from = 0; ; from += 1000) {
+      const { data, error: readError } = await supabase
+        .from("prospects")
+        .select("phone")
+        .eq("user_id", userId)
+        .range(from, from + 999);
+      if (readError) { setError(readError.message); setImporting(false); return; }
+      if (!data || data.length === 0) break;
+      existing.push(...data);
+      if (data.length < 1000) break;
+    }
+    const existingPhones = new Set(existing.map((p) => p.phone?.replace(/\s/g, "")));
 
     const toInsert = rows.filter((r) => !existingPhones.has(r.phone.replace(/\s/g, "")));
     const skipped = rows.length - toInsert.length;
@@ -120,7 +127,7 @@ export default function CsvImportModal({ onClose, onImported }: Props) {
     let imported = 0;
     for (let i = 0; i < toInsert.length; i += 50) {
       const batch = toInsert.slice(i, i + 50).map((r) => ({
-        user_id: user.id,
+        user_id: userId,
         name: r.name,
         phone: r.phone,
         address: r.address || null,

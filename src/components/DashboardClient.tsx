@@ -47,7 +47,7 @@ interface SaveStatus {
 }
 
 interface Props {
-  user: { email: string };
+  user: { email: string; id: string };
   plan: string;
   searchesUsed: number;
   searchesLimit: number;
@@ -124,7 +124,6 @@ export default function DashboardClient({ user, plan, searchesUsed: initialUsed,
 
     try {
       const supabase = createClient();
-      const { data: { user: authUser } } = await supabase.auth.getUser();
 
       const [res, savedRes] = await Promise.all([
         fetch("/api/search", {
@@ -132,12 +131,10 @@ export default function DashboardClient({ user, plan, searchesUsed: initialUsed,
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ job: jobVal.trim(), city: cityVal.trim() }),
         }),
-        authUser
-          ? supabase
-              .from("prospects")
-              .select("google_place_id, phone")
-              .eq("user_id", authUser.id)
-          : Promise.resolve({ data: [] }),
+        supabase
+          .from("prospects")
+          .select("google_place_id, phone")
+          .eq("user_id", user.id),
       ]);
 
       const data = await res.json();
@@ -195,15 +192,9 @@ export default function DashboardClient({ user, plan, searchesUsed: initialUsed,
     setSaveStatus({ loading: true, savedCount: 0, error: null });
 
     const supabase = createClient();
-    const { data: { user: authUser } } = await supabase.auth.getUser();
-
-    if (!authUser) {
-      setSaveStatus({ loading: false, savedCount: 0, error: "Non authentifié." });
-      return;
-    }
 
     const prospects = displayedResults.filter((r) => !r.alreadySaved).map((r) => ({
-      user_id: authUser.id,
+      user_id: user.id,
       name: r.name,
       phone: r.phone,
       address: r.address,

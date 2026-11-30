@@ -16,7 +16,7 @@ export default async function BoosterPage() {
 
   return (
     <BoosterClient
-      user={{ email: user.email ?? "" }}
+      user={{ email: user.email ?? "", id: user.id }}
       plan={sub?.plan ?? "free"}
       searchesUsed={sub?.searches_used ?? 0}
       searchesLimit={(sub?.searches_limit ?? 5) + (sub?.extra_credits ?? 0)}

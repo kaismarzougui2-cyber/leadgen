@@ -29,6 +29,7 @@ export default async function CrmPage() {
       initialProspects={prospects ?? []}
       initialFolders={folders ?? []}
       userEmail={user.email ?? ""}
+      userId={user.id}
     />
   );
 }
